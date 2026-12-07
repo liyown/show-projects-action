@@ -3,22 +3,129 @@ import * as github from '@actions/github'
 import * as fs from 'fs'
 import * as path from 'path'
 
-interface Repository {
+export interface Repository {
   name: string
   description: string | null
   html_url: string
   created_at: string
+  updated_at: string
+  pushed_at: string
+  stargazers_count: number
+  language: string | null
   fork: boolean
+  archived: boolean
 }
+
+export type OutputFormat = 'list' | 'table'
+export type SortBy = 'created' | 'stars' | 'updated' | 'pushed'
 
 function mapToRepository(repo: Record<string, unknown>): Repository {
   return {
     name: String(repo.name),
-    description: repo.description as string | null,
+    description: repo.description ? String(repo.description) : null,
     html_url: String(repo.html_url),
     created_at: String(repo.created_at || ''),
-    fork: Boolean(repo.fork)
+    updated_at: String(repo.updated_at || ''),
+    pushed_at: String(repo.pushed_at || ''),
+    stargazers_count: Number(repo.stargazers_count || 0),
+    language: repo.language ? String(repo.language) : null,
+    fork: Boolean(repo.fork),
+    archived: Boolean(repo.archived)
   }
+}
+
+export function sortRepositories(
+  repos: Repository[],
+  sortBy: SortBy
+): Repository[] {
+  const copy = [...repos]
+  if (sortBy === 'stars') {
+    return copy.sort(
+      (a, b) =>
+        b.stargazers_count - a.stargazers_count ||
+        b.pushed_at.localeCompare(a.pushed_at) ||
+        a.name.localeCompare(b.name)
+    )
+  }
+  if (sortBy === 'updated') {
+    return copy.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+  }
+  if (sortBy === 'pushed') {
+    return copy.sort((a, b) => b.pushed_at.localeCompare(a.pushed_at))
+  }
+  return copy.sort((a, b) => b.created_at.localeCompare(a.created_at))
+}
+
+function formatDescription(
+  raw: string | null,
+  maxLength: number,
+  escapePipes: boolean
+): string {
+  if (!raw) return ''
+  let text = raw.replace(/\s+/g, ' ').trim()
+  if (maxLength > 0 && text.length > maxLength) {
+    text = `${text.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`
+  }
+  if (escapePipes) {
+    text = text.replace(/\|/g, '\\|')
+  }
+  return text
+}
+
+export function renderProjectsMarkdown(
+  repos: Repository[],
+  options: {
+    format: OutputFormat
+    maxDescriptionLength: number
+    showLanguage: boolean
+    showStars: boolean
+  }
+): string {
+  if (options.format === 'table') {
+    const headers = ['Repository', 'Description']
+    const aligns = [':---', ':---']
+    if (options.showLanguage) {
+      headers.push('Language')
+      aligns.push(':---')
+    }
+    if (options.showStars) {
+      headers.push('Stars')
+      aligns.push('---:')
+    }
+    const lines = [`| ${headers.join(' | ')} |`, `| ${aligns.join(' | ')} |`]
+    for (const repo of repos) {
+      const desc =
+        formatDescription(
+          repo.description,
+          options.maxDescriptionLength,
+          true
+        ) || '—'
+      const cells = [`[${repo.name}](${repo.html_url})`, desc]
+      if (options.showLanguage) {
+        cells.push(repo.language || '—')
+      }
+      if (options.showStars) {
+        cells.push(
+          repo.stargazers_count > 0
+            ? repo.stargazers_count.toLocaleString('en-US')
+            : '—'
+        )
+      }
+      lines.push(`| ${cells.join(' | ')} |`)
+    }
+    return lines.join('\n')
+  }
+
+  return repos
+    .map((repo) => {
+      const desc = formatDescription(
+        repo.description,
+        options.maxDescriptionLength,
+        false
+      )
+      return `- [${repo.name}](${repo.html_url})${desc ? ` - ${desc}` : ''}`
+    })
+    .join('\n')
 }
 
 export async function run(): Promise<void> {
@@ -29,23 +136,37 @@ export async function run(): Promise<void> {
     const marker = core.getInput('marker') || '<!--PROJECTS-->'
     const excludeInput = core.getInput('exclude') || ''
     const includeForks = core.getInput('include-forks') === 'true'
-    const excludeList = excludeInput
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
+    const includeArchived = core.getInput('include-archived') !== 'false'
+    const formatInput = (core.getInput('format') || 'list').toLowerCase()
+    const format: OutputFormat = formatInput === 'table' ? 'table' : 'list'
+    const sortInput = (core.getInput('sort-by') || 'created').toLowerCase()
+    const sortBy: SortBy =
+      sortInput === 'stars' || sortInput === 'updated' || sortInput === 'pushed'
+        ? sortInput
+        : 'created'
+    const maxDescriptionLength = Math.max(
+      0,
+      Number.parseInt(core.getInput('max-description-length') || '0', 10) || 0
+    )
+    const showLanguage = core.getInput('show-language') !== 'false'
+    const showStars = core.getInput('show-stars') !== 'false'
+    const excludeSet = new Set(
+      excludeInput
+        .split(/[,\n]/)
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length > 0)
+    )
     const commit = core.getInput('commit') === 'true'
     const commitMessage =
       core.getInput('commit-message') || 'docs: update projects list'
 
     const octokit = github.getOctokit(token)
 
-    // Determine if owner is an organization or user
     let isOrg = false
     try {
       await octokit.rest.orgs.get({ org: owner })
       isOrg = true
     } catch {
-      // Not an organization, assume it's a user
       isOrg = false
     }
 
@@ -53,7 +174,6 @@ export async function run(): Promise<void> {
       `Fetching repositories for ${isOrg ? 'organization' : 'user'}: ${owner}`
     )
 
-    // Fetch all repositories for the owner
     const repos: Repository[] = []
     let page = 1
     const perPage = 100
@@ -87,22 +207,25 @@ export async function run(): Promise<void> {
       }
     }
 
-    // Filter out excluded and forked repositories (already sorted from API)
-    const filteredRepos = repos.filter(
-      (repo) => !excludeList.includes(repo.name) && (includeForks || !repo.fork)
+    const filteredRepos = sortRepositories(
+      repos.filter(
+        (repo) =>
+          !excludeSet.has(repo.name.toLowerCase()) &&
+          (includeForks || !repo.fork) &&
+          (includeArchived || !repo.archived)
+      ),
+      sortBy
     )
 
     core.info(`Found ${filteredRepos.length} repositories`)
 
-    // Generate projects list in markdown format
-    const projectsMarkdown = filteredRepos
-      .map((repo) => {
-        const description = repo.description ? ` - ${repo.description}` : ''
-        return `- [${repo.name}](${repo.html_url})${description}`
-      })
-      .join('\n')
+    const projectsMarkdown = renderProjectsMarkdown(filteredRepos, {
+      format,
+      maxDescriptionLength,
+      showLanguage,
+      showStars
+    })
 
-    // Read README file
     const workspacePath = process.env.GITHUB_WORKSPACE || '.'
     const fullReadmePath = path.join(workspacePath, readmePath)
 
@@ -111,9 +234,9 @@ export async function run(): Promise<void> {
       return
     }
 
-    let readmeContent = fs.readFileSync(fullReadmePath, 'utf-8')
+    const originalContent = fs.readFileSync(fullReadmePath, 'utf-8')
+    let readmeContent = originalContent
 
-    // Check if marker exists
     if (!readmeContent.includes(marker)) {
       core.setFailed(
         `Marker "${marker}" not found in ${readmePath}. Please add the marker to your README.`
@@ -121,8 +244,6 @@ export async function run(): Promise<void> {
       return
     }
 
-    // Replace marker with projects list
-    // Use paired markers: <!--PROJECTS--> and <!--/PROJECTS-->
     const startMarker = marker
     const endMarker = marker.replace(/^<!--/, '<!--/').replace(/-->$/, '-->')
 
@@ -134,13 +255,11 @@ export async function run(): Promise<void> {
     )
 
     if (pairedRegex.test(readmeContent)) {
-      // Paired markers found, replace content between them
       readmeContent = readmeContent.replace(
         pairedRegex,
         `$1\n${projectsMarkdown}\n$2`
       )
     } else {
-      // No paired markers: insert after single marker, keep existing content
       const markerIndex = readmeContent.indexOf(startMarker)
       const afterMarker = readmeContent.substring(
         markerIndex + startMarker.length
@@ -152,14 +271,18 @@ export async function run(): Promise<void> {
         afterMarker
     }
 
-    // Write updated README
+    if (readmeContent === originalContent) {
+      core.info(`No changes detected in ${readmePath}`)
+      core.setOutput('projects-count', filteredRepos.length.toString())
+      return
+    }
+
     fs.writeFileSync(fullReadmePath, readmeContent)
 
     core.info(
       `Successfully updated ${readmePath} with ${filteredRepos.length} projects`
     )
 
-    // Commit and push if enabled
     if (commit) {
       core.info('Committing changes...')
 
@@ -172,13 +295,11 @@ export async function run(): Promise<void> {
       } else {
         const [repoOwner, repoName] = githubRepo.split('/')
 
-        // Create commit with retry logic
         let committed = false
         let retries = 3
 
         while (!committed && retries > 0) {
           try {
-            // Get the file SHA for update
             let fileSha = ''
             try {
               const fileResponse = await octokit.rest.repos.getContent({
@@ -196,7 +317,6 @@ export async function run(): Promise<void> {
               // File might be new, continue without SHA
             }
 
-            // Create commit
             const commitResponse =
               await octokit.rest.repos.createOrUpdateFileContents({
                 owner: repoOwner,
@@ -224,7 +344,6 @@ export async function run(): Promise<void> {
       }
     }
 
-    // Set output
     core.setOutput('projects-count', filteredRepos.length.toString())
   } catch (error) {
     if (error instanceof Error) {
@@ -236,5 +355,3 @@ export async function run(): Promise<void> {
 function escapeRegExp(string: string): string {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
-
-run()

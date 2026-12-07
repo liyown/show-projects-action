@@ -60627,11 +60627,78 @@ function getOctokit(token, options, ...additionalPlugins) {
 function mapToRepository(repo) {
     return {
         name: String(repo.name),
-        description: repo.description,
+        description: repo.description ? String(repo.description) : null,
         html_url: String(repo.html_url),
         created_at: String(repo.created_at || ''),
-        fork: Boolean(repo.fork)
+        updated_at: String(repo.updated_at || ''),
+        pushed_at: String(repo.pushed_at || ''),
+        stargazers_count: Number(repo.stargazers_count || 0),
+        language: repo.language ? String(repo.language) : null,
+        fork: Boolean(repo.fork),
+        archived: Boolean(repo.archived)
     };
+}
+function sortRepositories(repos, sortBy) {
+    const copy = [...repos];
+    if (sortBy === 'stars') {
+        return copy.sort((a, b) => b.stargazers_count - a.stargazers_count ||
+            b.pushed_at.localeCompare(a.pushed_at) ||
+            a.name.localeCompare(b.name));
+    }
+    if (sortBy === 'updated') {
+        return copy.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    }
+    if (sortBy === 'pushed') {
+        return copy.sort((a, b) => b.pushed_at.localeCompare(a.pushed_at));
+    }
+    return copy.sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+function formatDescription(raw, maxLength, escapePipes) {
+    if (!raw)
+        return '';
+    let text = raw.replace(/\s+/g, ' ').trim();
+    if (maxLength > 0 && text.length > maxLength) {
+        text = `${text.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+    }
+    if (escapePipes) {
+        text = text.replace(/\|/g, '\\|');
+    }
+    return text;
+}
+function renderProjectsMarkdown(repos, options) {
+    if (options.format === 'table') {
+        const headers = ['Repository', 'Description'];
+        const aligns = [':---', ':---'];
+        if (options.showLanguage) {
+            headers.push('Language');
+            aligns.push(':---');
+        }
+        if (options.showStars) {
+            headers.push('Stars');
+            aligns.push('---:');
+        }
+        const lines = [`| ${headers.join(' | ')} |`, `| ${aligns.join(' | ')} |`];
+        for (const repo of repos) {
+            const desc = formatDescription(repo.description, options.maxDescriptionLength, true) || '—';
+            const cells = [`[${repo.name}](${repo.html_url})`, desc];
+            if (options.showLanguage) {
+                cells.push(repo.language || '—');
+            }
+            if (options.showStars) {
+                cells.push(repo.stargazers_count > 0
+                    ? repo.stargazers_count.toLocaleString('en-US')
+                    : '—');
+            }
+            lines.push(`| ${cells.join(' | ')} |`);
+        }
+        return lines.join('\n');
+    }
+    return repos
+        .map((repo) => {
+        const desc = formatDescription(repo.description, options.maxDescriptionLength, false);
+        return `- [${repo.name}](${repo.html_url})${desc ? ` - ${desc}` : ''}`;
+    })
+        .join('\n');
 }
 async function run() {
     try {
@@ -60641,25 +60708,32 @@ async function run() {
         const marker = getInput('marker') || '<!--PROJECTS-->';
         const excludeInput = getInput('exclude') || '';
         const includeForks = getInput('include-forks') === 'true';
-        const excludeList = excludeInput
-            .split(',')
-            .map((s) => s.trim())
-            .filter((s) => s.length > 0);
+        const includeArchived = getInput('include-archived') !== 'false';
+        const formatInput = (getInput('format') || 'list').toLowerCase();
+        const format = formatInput === 'table' ? 'table' : 'list';
+        const sortInput = (getInput('sort-by') || 'created').toLowerCase();
+        const sortBy = sortInput === 'stars' || sortInput === 'updated' || sortInput === 'pushed'
+            ? sortInput
+            : 'created';
+        const maxDescriptionLength = Math.max(0, Number.parseInt(getInput('max-description-length') || '0', 10) || 0);
+        const showLanguage = getInput('show-language') !== 'false';
+        const showStars = getInput('show-stars') !== 'false';
+        const excludeSet = new Set(excludeInput
+            .split(/[,\n]/)
+            .map((s) => s.trim().toLowerCase())
+            .filter((s) => s.length > 0));
         const commit = getInput('commit') === 'true';
         const commitMessage = getInput('commit-message') || 'docs: update projects list';
         const octokit = getOctokit(token);
-        // Determine if owner is an organization or user
         let isOrg = false;
         try {
             await octokit.rest.orgs.get({ org: owner });
             isOrg = true;
         }
         catch {
-            // Not an organization, assume it's a user
             isOrg = false;
         }
         info(`Fetching repositories for ${isOrg ? 'organization' : 'user'}: ${owner}`);
-        // Fetch all repositories for the owner
         const repos = [];
         let page = 1;
         const perPage = 100;
@@ -60688,43 +60762,37 @@ async function run() {
                 break;
             }
         }
-        // Filter out excluded and forked repositories (already sorted from API)
-        const filteredRepos = repos.filter((repo) => !excludeList.includes(repo.name) &&
-            (includeForks || !repo.fork));
+        const filteredRepos = sortRepositories(repos.filter((repo) => !excludeSet.has(repo.name.toLowerCase()) &&
+            (includeForks || !repo.fork) &&
+            (includeArchived || !repo.archived)), sortBy);
         info(`Found ${filteredRepos.length} repositories`);
-        // Generate projects list in markdown format
-        const projectsMarkdown = filteredRepos
-            .map((repo) => {
-            const description = repo.description ? ` - ${repo.description}` : '';
-            return `- [${repo.name}](${repo.html_url})${description}`;
-        })
-            .join('\n');
-        // Read README file
+        const projectsMarkdown = renderProjectsMarkdown(filteredRepos, {
+            format,
+            maxDescriptionLength,
+            showLanguage,
+            showStars
+        });
         const workspacePath = process.env.GITHUB_WORKSPACE || '.';
         const fullReadmePath = path.join(workspacePath, readmePath);
         if (!fs.existsSync(fullReadmePath)) {
             setFailed(`README file not found: ${fullReadmePath}`);
             return;
         }
-        let readmeContent = fs.readFileSync(fullReadmePath, 'utf-8');
-        // Check if marker exists
+        const originalContent = fs.readFileSync(fullReadmePath, 'utf-8');
+        let readmeContent = originalContent;
         if (!readmeContent.includes(marker)) {
             setFailed(`Marker "${marker}" not found in ${readmePath}. Please add the marker to your README.`);
             return;
         }
-        // Replace marker with projects list
-        // Use paired markers: <!--PROJECTS--> and <!--/PROJECTS-->
         const startMarker = marker;
         const endMarker = marker.replace(/^<!--/, '<!--/').replace(/-->$/, '-->');
         const startRegex = escapeRegExp(startMarker);
         const endRegex = escapeRegExp(endMarker);
         const pairedRegex = new RegExp(`(${startRegex})[\\s\\S]*?(${endRegex})`, 'g');
         if (pairedRegex.test(readmeContent)) {
-            // Paired markers found, replace content between them
             readmeContent = readmeContent.replace(pairedRegex, `$1\n${projectsMarkdown}\n$2`);
         }
         else {
-            // No paired markers: insert after single marker, keep existing content
             const markerIndex = readmeContent.indexOf(startMarker);
             const afterMarker = readmeContent.substring(markerIndex + startMarker.length);
             readmeContent =
@@ -60733,10 +60801,13 @@ async function run() {
                     projectsMarkdown +
                     afterMarker;
         }
-        // Write updated README
+        if (readmeContent === originalContent) {
+            info(`No changes detected in ${readmePath}`);
+            setOutput('projects-count', filteredRepos.length.toString());
+            return;
+        }
         fs.writeFileSync(fullReadmePath, readmeContent);
         info(`Successfully updated ${readmePath} with ${filteredRepos.length} projects`);
-        // Commit and push if enabled
         if (commit) {
             info('Committing changes...');
             const githubActor = process.env.GITHUB_ACTOR;
@@ -60747,12 +60818,10 @@ async function run() {
             }
             else {
                 const [repoOwner, repoName] = githubRepo.split('/');
-                // Create commit with retry logic
                 let committed = false;
                 let retries = 3;
                 while (!committed && retries > 0) {
                     try {
-                        // Get the file SHA for update
                         let fileSha = '';
                         try {
                             const fileResponse = await octokit.rest.repos.getContent({
@@ -60768,7 +60837,6 @@ async function run() {
                         catch {
                             // File might be new, continue without SHA
                         }
-                        // Create commit
                         const commitResponse = await octokit.rest.repos.createOrUpdateFileContents({
                             owner: repoOwner,
                             repo: repoName,
@@ -60793,7 +60861,6 @@ async function run() {
                 }
             }
         }
-        // Set output
         setOutput('projects-count', filteredRepos.length.toString());
     }
     catch (error) {
@@ -60805,7 +60872,6 @@ async function run() {
 function escapeRegExp(string) {
     return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
-run();
 
 /**
  * The entrypoint for the action. This file simply imports and runs the action's

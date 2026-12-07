@@ -1,14 +1,13 @@
 name: Show Projects
 description:
-  Display organization/user repositories in README sorted by creation time
-author: Your name or organization here
+  Display organization/user repositories in README as a list or table with
+  flexible sorting and filtering
+author: Yaowen Liu
 
-# Add your action's branding here. This will appear on the GitHub Marketplace.
 branding:
   icon: list
   color: blue
 
-# Define your inputs here.
 inputs:
   token:
     description: GitHub token for API access
@@ -27,13 +26,40 @@ inputs:
     required: false
     default: '<!--PROJECTS-->'
   exclude:
-    description: Comma-separated list of repositories to exclude
+    description: Comma- or newline-separated list of repository names to exclude
     required: false
     default: ''
   include-forks:
     description: Include forked repositories in the list
     required: false
     default: 'false'
+  include-archived:
+    description: Include archived repositories in the list
+    required: false
+    default: 'true'
+  format:
+    description: Output format ('list' or 'table')
+    required: false
+    default: 'list'
+  sort-by:
+    description:
+      Sort repositories by ('created', 'stars', 'updated', or 'pushed')
+    required: false
+    default: 'created'
+  max-description-length:
+    description:
+      Optional maximum length for repository descriptions (0 disables
+      truncation)
+    required: false
+    default: '0'
+  show-language:
+    description: Show primary language column in table format
+    required: false
+    default: 'true'
+  show-stars:
+    description: Show stars column in table format
+    required: false
+    default: 'true'
   commit:
     description: Whether to commit changes automatically
     required: false
@@ -43,7 +69,6 @@ inputs:
     required: false
     default: 'docs: update projects list'
 
-# Define your outputs here.
 outputs:
   projects-count:
     description: Number of projects displayed
